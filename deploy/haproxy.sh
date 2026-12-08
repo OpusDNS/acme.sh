@@ -43,7 +43,8 @@
 # needing to reload HAProxy. Default is "no".
 #
 # Require the socat binary. DEPLOY_HAPROXY_STATS_SOCKET variable uses the socat
-# address format.
+# address format. The certificate can be deployed to a comma separated ',' list
+# of hosts ("TCP4:10.0.0.1:1999,TCP4:10.0.0.2:1999")
 #
 # export DEPLOY_HAPROXY_MASTER_CLI="UNIX:/run/haproxy-master.sock"
 #
@@ -172,10 +173,7 @@ haproxy_deploy() {
   # Set the suffix depending if we are creating a bundle or not
   if [ "${Le_Deploy_haproxy_bundle}" = "yes" ]; then
     _info "Bundle creation requested"
-    # Initialise $Le_Keylength if its not already set
-    if [ -z "${Le_Keylength}" ]; then
-      Le_Keylength=""
-    fi
+    # shellcheck disable=SC2154 # Le_Keylength is set by acme.sh core, not this hook
     if _isEccKey "${Le_Keylength}"; then
       _info "ECC key type detected"
       _suffix=".ecdsa"
@@ -193,7 +191,6 @@ haproxy_deploy() {
   _issuer="${_pem}.issuer"
   _ocsp="${_pem}.ocsp"
   _reload="${Le_Deploy_haproxy_reload}"
-  _statssock="${Le_Deploy_haproxy_stats_socket}"
 
   _info "Deploying PEM file"
   # Create a temporary PEM file
@@ -250,8 +247,13 @@ haproxy_deploy() {
     _ocsp_url=$(${ACME_OPENSSL_BIN:-openssl} x509 -noout -ocsp_uri -in "${_pem}")
     _debug _ocsp_url "${_ocsp_url}"
 
-    # Only process OCSP if URL was present
-    if [ "${_ocsp_url}" != "" ]; then
+    if [ -z "${_ocsp_url}" ]; then
+      # Non fatal: No OCSP URL was found in the certificate
+      _err "OCSP update requested but no OCSP URL was found in certificate"
+    elif ! _is_safe_url "${_ocsp_url}"; then
+      _err "Invalid OCSP URL in the certificate: $_ocsp_url"
+      _ret=1
+    else
       # Extract the hostname from the OCSP URL
       _info "Extracting OCSP URL"
       _ocsp_host=$(echo "${_ocsp_url}" | cut -d/ -f3)
@@ -259,49 +261,12 @@ haproxy_deploy() {
 
       # Only process the certificate if we have a .issuer file
       if [ -r "${_issuer}" ]; then
-        # Check if issuer cert is also a root CA cert
-        _subjectdn=$(${ACME_OPENSSL_BIN:-openssl} x509 -in "${_issuer}" -subject -noout | cut -d'/' -f2,3,4,5,6,7,8,9,10)
-        _debug _subjectdn "${_subjectdn}"
-        _issuerdn=$(${ACME_OPENSSL_BIN:-openssl} x509 -in "${_issuer}" -issuer -noout | cut -d'/' -f2,3,4,5,6,7,8,9,10)
-        _debug _issuerdn "${_issuerdn}"
-        _info "Requesting OCSP response"
-        # If the issuer is a CA cert then our command line has "-CAfile" added
-        if [ "${_subjectdn}" = "${_issuerdn}" ]; then
-          _cafile_argument="-CAfile \"${_issuer}\""
-        else
-          _cafile_argument=""
-        fi
-        _debug _cafile_argument "${_cafile_argument}"
-        # if OpenSSL/LibreSSL is v1.1 or above, the format for the -header option has changed
-        _openssl_version=$(${ACME_OPENSSL_BIN:-openssl} version | cut -d' ' -f2)
-        _debug _openssl_version "${_openssl_version}"
-        _openssl_major=$(echo "${_openssl_version}" | cut -d '.' -f1)
-        _openssl_minor=$(echo "${_openssl_version}" | cut -d '.' -f2)
-        if [ "${_openssl_major}" -eq "1" ] && [ "${_openssl_minor}" -ge "1" ] || [ "${_openssl_major}" -ge "2" ]; then
-          _header_sep="="
-        else
-          _header_sep=" "
-        fi
-        # Request the OCSP response from the issuer and store it
-        _openssl_ocsp_cmd="${ACME_OPENSSL_BIN:-openssl} ocsp \
-          -issuer \"${_issuer}\" \
-          -cert \"${_pem}\" \
-          -url \"${_ocsp_url}\" \
-          -header Host${_header_sep}\"${_ocsp_host}\" \
-          -respout \"${_ocsp}\" \
-          -verify_other \"${_issuer}\" \
-          ${_cafile_argument} \
-          | grep -q \"${_pem}: good\""
-        _debug _openssl_ocsp_cmd "${_openssl_ocsp_cmd}"
-        eval "${_openssl_ocsp_cmd}"
+        _haproxy_ocsp_request
         _ret=$?
       else
         # Non fatal: No issuer file was present so no OCSP stapling file created
         _err "OCSP stapling in use but no .issuer file was present"
       fi
-    else
-      # Non fatal: No OCSP url was found int the certificate
-      _err "OCSP update requested but no OCSP URL was found in certificate"
     fi
 
     # Non fatal: Check return code of openssl command
@@ -327,62 +292,60 @@ haproxy_deploy() {
 
     # Update certificate over HAProxy stats socket or master CLI.
     if _exists socat; then
-      # look for the certificate on the stats socket, to chose between updating or creating one
-      _socat_cert_cmd="echo '${_cmdpfx}show ssl cert' | socat '${_statssock}' - | grep -q '^${_pem}$'"
-      _debug _socat_cert_cmd "${_socat_cert_cmd}"
-      eval "${_socat_cert_cmd}"
-      _ret=$?
-      if [ "${_ret}" != "0" ]; then
-        _newcert="1"
-        _info "Creating new certificate '${_pem}' over HAProxy ${_socketname}."
-        # certificate wasn't found, it's a new one. We should check if the crt-list exists and creates/inserts the certificate.
-        _socat_crtlist_show_cmd="echo '${_cmdpfx}show ssl crt-list' | socat '${_statssock}' - | grep -q '^${Le_Deploy_haproxy_pem_path}$'"
-        _debug _socat_crtlist_show_cmd "${_socat_crtlist_show_cmd}"
-        eval "${_socat_crtlist_show_cmd}"
+      IFS=','
+      for _statssock in ${Le_Deploy_haproxy_stats_socket}; do
+        # look for the certificate on the stats socket, to choose between updating or creating one
+        _debug "HAProxy request show ssl cert" "${_statssock}"
+        echo "${_cmdpfx}show ssl cert" | socat "${_statssock}" - | grep -q "^${_pem}$"
         _ret=$?
         if [ "${_ret}" != "0" ]; then
-          _err "Couldn't find '${Le_Deploy_haproxy_pem_path}' in haproxy 'show ssl crt-list'"
-          return "${_ret}"
+          _newcert="1"
+          _info "Creating new certificate '${_pem}' over HAProxy ${_socketname}."
+          # certificate wasn't found, it's a new one. We should check if the crt-list exists and creates/inserts the certificate.
+          _debug "HAProxy request show ssl crt-list" "${_statssock}"
+          echo "${_cmdpfx}show ssl crt-list" | socat "${_statssock}" - | grep -q "^${Le_Deploy_haproxy_pem_path}$"
+          _ret=$?
+          if [ "${_ret}" != "0" ]; then
+            _err "Couldn't find '${Le_Deploy_haproxy_pem_path}' in haproxy 'show ssl crt-list'"
+            return "${_ret}"
+          fi
+          # create a new certificate
+          _debug "HAProxy request new ssl cert" "${_statssock}"
+          echo "${_cmdpfx}new ssl cert ${_pem}" | socat "${_statssock}" - | grep -q 'New empty'
+          _ret=$?
+          if [ "${_ret}" != "0" ]; then
+            _err "Couldn't create '${_pem}' in haproxy"
+            return "${_ret}"
+          fi
+        else
+          _info "Update existing certificate '${_pem}' over HAProxy ${_socketname}."
         fi
-        # create a new certificate
-        _socat_new_cmd="echo '${_cmdpfx}new ssl cert ${_pem}' | socat '${_statssock}' - | grep -q 'New empty'"
-        _debug _socat_new_cmd "${_socat_new_cmd}"
-        eval "${_socat_new_cmd}"
-        _ret=$?
-        if [ "${_ret}" != "0" ]; then
-          _err "Couldn't create '${_pem}' in haproxy"
-          return "${_ret}"
-        fi
-      else
-        _info "Update existing certificate '${_pem}' over HAProxy ${_socketname}."
-      fi
-      _socat_cert_set_cmd="echo -e '${_cmdpfx}set ssl cert ${_pem} <<\n$(cat "${_pem}")\n' | socat '${_statssock}' - | grep -q 'Transaction created'"
-      _secure_debug _socat_cert_set_cmd "${_socat_cert_set_cmd}"
-      eval "${_socat_cert_set_cmd}"
-      _ret=$?
-      if [ "${_ret}" != "0" ]; then
-        _err "Can't update '${_pem}' in haproxy"
-        return "${_ret}"
-      fi
-      _socat_cert_commit_cmd="echo '${_cmdpfx}commit ssl cert ${_pem}' | socat '${_statssock}' - | grep -q '^Success!$'"
-      _debug _socat_cert_commit_cmd "${_socat_cert_commit_cmd}"
-      eval "${_socat_cert_commit_cmd}"
-      _ret=$?
-      if [ "${_ret}" != "0" ]; then
-        _err "Can't commit '${_pem}' in haproxy"
-        return ${_ret}
-      fi
-      if [ "${_newcert}" = "1" ]; then
-        # if this is a new certificate, it needs to be inserted into the crt-list`
-        _socat_cert_add_cmd="echo '${_cmdpfx}add ssl crt-list ${Le_Deploy_haproxy_pem_path} ${_pem}' | socat '${_statssock}' - | grep -q 'Success!'"
-        _debug _socat_cert_add_cmd "${_socat_cert_add_cmd}"
-        eval "${_socat_cert_add_cmd}"
+        # "Transaction updated" is replied instead of "created" when an uncommitted transaction exists.
+        _debug "HAProxy request set ssl cert" "${_statssock}"
+        printf '%s\n%s\n\n' "${_cmdpfx}set ssl cert ${_pem} <<" "$(cat "${_pem}")" | socat "${_statssock}" - | grep -qE 'Transaction (created|updated)'
         _ret=$?
         if [ "${_ret}" != "0" ]; then
           _err "Can't update '${_pem}' in haproxy"
           return "${_ret}"
         fi
-      fi
+        _debug "HAProxy request commit ssl cert" "${_statssock}"
+        echo "${_cmdpfx}commit ssl cert ${_pem}" | socat "${_statssock}" - | grep -q '^Success!$'
+        _ret=$?
+        if [ "${_ret}" != "0" ]; then
+          _err "Can't commit '${_pem}' in haproxy"
+          return "${_ret}"
+        fi
+        if [ "${_newcert}" = "1" ]; then
+          # if this is a new certificate, it needs to be inserted into the crt-list`
+          _debug "HAProxy request add ssl crt-list" "${_statssock}"
+          echo "${_cmdpfx}add ssl crt-list ${Le_Deploy_haproxy_pem_path} ${_pem}" | socat "${_statssock}" - | grep -q 'Success!'
+          _ret=$?
+          if [ "${_ret}" != "0" ]; then
+            _err "Can't update '${_pem}' in haproxy"
+            return "${_ret}"
+          fi
+        fi
+      done
     else
       _err "'socat' is not available, couldn't update over ${_socketname}"
     fi
@@ -400,4 +363,36 @@ haproxy_deploy() {
   fi
 
   return 0
+}
+
+_haproxy_ocsp_request() {
+  # Check if issuer cert is also a root CA cert
+  _subjectdn=$(${ACME_OPENSSL_BIN:-openssl} x509 -in "${_issuer}" -subject -noout | cut -d'/' -f2,3,4,5,6,7,8,9,10)
+  _debug _subjectdn "${_subjectdn}"
+  _issuerdn=$(${ACME_OPENSSL_BIN:-openssl} x509 -in "${_issuer}" -issuer -noout | cut -d'/' -f2,3,4,5,6,7,8,9,10)
+  _debug _issuerdn "${_issuerdn}"
+  _info "Requesting OCSP response"
+
+  # OpenSSL 1.1+ expects -header Host=value (one argument), while
+  # LibreSSL keeps the old two-argument form -header Host value at any
+  # version (3.x/4.x), so it must be detected by name, not by number.
+  _openssl_name=$(${ACME_OPENSSL_BIN:-openssl} version | cut -d' ' -f1)
+  _openssl_version=$(${ACME_OPENSSL_BIN:-openssl} version | cut -d' ' -f2)
+  _debug _openssl_name "${_openssl_name}"
+  _debug _openssl_version "${_openssl_version}"
+  _openssl_major=$(echo "${_openssl_version}" | cut -d '.' -f1)
+  _openssl_minor=$(echo "${_openssl_version}" | cut -d '.' -f2)
+
+  set -- ocsp -issuer "${_issuer}" -cert "${_pem}" -url "${_ocsp_url}"
+  if [ "${_openssl_name}" != "LibreSSL" ] && { [ "${_openssl_major}" -eq "1" ] && [ "${_openssl_minor}" -ge "1" ] || [ "${_openssl_major}" -ge "2" ]; }; then
+    set -- "$@" -header "Host=${_ocsp_host}"
+  else
+    set -- "$@" -header Host "${_ocsp_host}"
+  fi
+  set -- "$@" -respout "${_ocsp}" -verify_other "${_issuer}"
+  if [ "${_subjectdn}" = "${_issuerdn}" ]; then
+    set -- "$@" -CAfile "${_issuer}"
+  fi
+
+  ${ACME_OPENSSL_BIN:-openssl} "$@" | grep -q "${_pem}: good"
 }
